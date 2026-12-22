@@ -1,18 +1,20 @@
-"""YogduOJ 判题机 · 第 2 步：鉴权 + 四字段校验
+"""YogduOJ 判题机 · 第 3 步：幂等（指纹 + 202 / 200 / 409 + 并发只建一条）
 
-在「第 1 步：建表 + PUT/GET + 统一错误体」基础上加：
-  - 所有接口都要带 Authorization: Bearer <令牌>，缺了或错了 → 401
-  - PUT 的四个字段必须齐全、类型正确、language 在枚举内、sha 是 64 位小写 hex → 否则 400
-  - 未知字段忽略（契约 §2.2 实现建议）；metadata 里除 language 外的字段本期不校验
+在「第 2 步：鉴权 + 四字段校验」基础上加：
+  - 指纹 fingerprint()：把解析后的四个字段按固定顺序序列化，再取 sha256
+  - 首次接单 → 202；同 ID 同内容 → 200；同 ID 不同内容 → 409
+  - 用 INSERT ... ON CONFLICT DO NOTHING 把「查重 + 插入」做成一步，20 并发只落 1 条
 
-本步还没做：幂等比对 409（第 3 步）、状态推进与假 worker（第 4 步）、重启恢复（第 5 步）。
+本步还没做：状态推进与假 worker（第 4 步）、重启恢复（第 5 步）。
 """
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 
 from flask import Flask, jsonify, request
@@ -42,7 +44,8 @@ def service_token() -> str:
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_file())
+    # timeout=30：并发写时如果数据库被别人锁着，最多等 30 秒而不是立刻报错
+    conn = sqlite3.connect(db_file(), timeout=30)
     conn.row_factory = sqlite3.Row          # 让 row["status"] 能按列名取值
     return conn
 
@@ -70,6 +73,28 @@ def error(code: str, message: str, status: int):
     return jsonify({"error": {"code": code, "message": message}}), status
 
 
+def result_of(row) -> dict | None:
+    """把库里存的 result_json 字符串还原成对象；没有就是 None。"""
+    return json.loads(row["result_json"]) if row["result_json"] else None
+
+
+# ---------------------------------------------------------------- 幂等指纹
+
+def fingerprint(body: dict) -> str:
+    """契约 v1.1 §3：只取解析后的四个字段，规范化后取 sha256。
+
+    键顺序、空白、未知字段都不影响结果（因为这里只挑四个字段、sort_keys 排序）。
+    """
+    canonical = {
+        "source_code": body["source_code"],
+        "metadata": body["metadata"],        # 整个 metadata 对象都参与
+        "bundle_sha256": body["bundle_sha256"],
+        "bundle_url": body["bundle_url"],
+    }
+    text = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 # ---------------------------------------------------------------- 鉴权与校验
 
 def check_auth():
@@ -85,7 +110,6 @@ def check_auth():
 
 def validate_job_body(body: dict) -> str | None:
     """校验请求体四个字段。通过返回 None，否则返回错误说明（调用方回 400）。"""
-    # 1) source_code：必须存在、是字符串、不是空白
     if "source_code" not in body:
         return "missing field: source_code"
     if not isinstance(body["source_code"], str):
@@ -93,7 +117,6 @@ def validate_job_body(body: dict) -> str | None:
     if body["source_code"].strip() == "":
         return "source_code must not be empty"
 
-    # 2) metadata：必须是对象，且 metadata.language 在白名单内
     if "metadata" not in body:
         return "missing field: metadata"
     if not isinstance(body["metadata"], dict):
@@ -104,14 +127,12 @@ def validate_job_body(body: dict) -> str | None:
     if not isinstance(language, str) or language not in LANGUAGES:
         return "metadata.language must be one of: cpp17, python3"
 
-    # 3) bundle_sha256：64 位小写十六进制
     if "bundle_sha256" not in body:
         return "missing field: bundle_sha256"
     sha = body["bundle_sha256"]
     if not isinstance(sha, str) or not SHA256_RE.match(sha):
         return "bundle_sha256 must be 64 lowercase hex characters"
 
-    # 4) bundle_url：非空字符串
     if "bundle_url" not in body:
         return "missing field: bundle_url"
     if not isinstance(body["bundle_url"], str) or body["bundle_url"] == "":
@@ -144,25 +165,39 @@ def put_job(job_id: str):
     if problem is not None:
         return error("INVALID_FIELD", problem, 400)
 
+    fp = fingerprint(body)
+
     conn = get_db()
     try:
-        row = conn.execute(
-            "SELECT job_id, status FROM jobs WHERE job_id = ?", (job_id,)
-        ).fetchone()
-
-        if row is not None:
-            # 第 3 步这里要补指纹比对：同内容 200，不同内容 409
-            return jsonify({"job_id": job_id, "status": row["status"], "result": None}), 200
-
-        conn.execute(
-            "INSERT INTO jobs (job_id, raw_body, status, created_at) VALUES (?, ?, ?, ?)",
-            (job_id, raw, "QUEUED", time.time()),
+        # 一句话完成「没就插、有就不动」：靠主键唯一性，数据库保证原子
+        cur = conn.execute(
+            "INSERT INTO jobs (job_id, raw_body, fingerprint, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(job_id) DO NOTHING",
+            (job_id, raw, fp, "QUEUED", time.time()),
         )
+        inserted = cur.rowcount == 1
         conn.commit()
+
+        if inserted:
+            return jsonify({"job_id": job_id, "status": "QUEUED", "result": None}), 202
+
+        row = conn.execute(
+            "SELECT job_id, status, fingerprint, raw_body, result_json FROM jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
     finally:
         conn.close()
 
-    return jsonify({"job_id": job_id, "status": "QUEUED", "result": None}), 202
+    existing_fp = row["fingerprint"]
+    if existing_fp is None:
+        # 兼容第 2 步留下的旧行：那时没写指纹，用原始请求补算
+        existing_fp = fingerprint(json.loads(row["raw_body"]))
+
+    if existing_fp != fp:
+        return error("JOB_CONFLICT", "job_id already exists with different request content", 409)
+
+    return jsonify({"job_id": row["job_id"], "status": row["status"], "result": result_of(row)}), 200
 
 
 @app.get("/judge_api/jobs/<job_id>")
@@ -185,8 +220,7 @@ def get_job(job_id: str):
     if row is None:
         return error("NOT_FOUND", "job not found", 404)
 
-    result = json.loads(row["result_json"]) if row["result_json"] else None
-    return jsonify({"job_id": row["job_id"], "status": row["status"], "result": result}), 200
+    return jsonify({"job_id": row["job_id"], "status": row["status"], "result": result_of(row)}), 200
 
 
 # 非业务路由的错误也回统一错误体，别让 Flask 回 HTML
@@ -216,6 +250,7 @@ SAMPLE = {
 JOB1 = "4d2142c9-4e21-4b48-9d7a-f97582585cc9"
 JOB2 = "11111111-2222-4333-8444-555555555555"
 JOB3 = "22222222-3333-4444-8555-666666666666"
+JOB4 = "33333333-4444-4555-8666-777777777777"
 
 
 def selftest() -> None:
@@ -240,6 +275,14 @@ def selftest() -> None:
             failed += 1
             print(f"[红] {name} {detail}")
 
+    def put(job_id, payload, raw_text=None):
+        return client.put(
+            f"/judge_api/jobs/{job_id}",
+            data=raw_text if raw_text is not None else json.dumps(payload),
+            content_type="application/json",
+            headers=auth,
+        )
+
     # ---- 鉴权 ----
     r = client.put(f"/judge_api/jobs/{JOB1}", data=json.dumps(SAMPLE), content_type="application/json")
     b = r.get_json()
@@ -257,7 +300,7 @@ def selftest() -> None:
     check("T4 不是 Bearer 格式 → 401", r.status_code == 401, f"得到 {r.status_code}")
 
     # ---- 正常 PUT / GET ----
-    r = client.put(f"/judge_api/jobs/{JOB1}", data=json.dumps(SAMPLE), content_type="application/json", headers=auth)
+    r = put(JOB1, SAMPLE)
     b = r.get_json()
     check("T5 首次 PUT → 202 QUEUED", r.status_code == 202 and b.get("status") == "QUEUED" and b.get("result") is None, f"得到 {r.status_code} {b}")
 
@@ -270,54 +313,119 @@ def selftest() -> None:
     check("T7 GET 不存在 → 404 统一错误体", r.status_code == 404 and b["error"]["code"] == "NOT_FOUND" and "message" in b["error"], f"得到 {r.status_code} {b}")
 
     # ---- job_id / JSON 格式 ----
-    r = client.put("/judge_api/jobs/abc", data=json.dumps(SAMPLE), content_type="application/json", headers=auth)
+    r = put("abc", SAMPLE)
     b = r.get_json()
     check("T8 非法 job_id → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_JOB_ID", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data="{not json", content_type="application/json", headers=auth)
+    r = put(JOB2, None, raw_text="{not json")
     b = r.get_json()
     check("T9 非法 JSON → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_BODY", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data="[1,2,3]", content_type="application/json", headers=auth)
+    r = put(JOB2, None, raw_text="[1,2,3]")
     b = r.get_json()
     check("T10 JSON 非对象 → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_BODY", f"得到 {r.status_code} {b}")
 
     # ---- 四字段校验 ----
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({k: v for k, v in SAMPLE.items() if k != "source_code"}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {k: v for k, v in SAMPLE.items() if k != "source_code"})
     b = r.get_json()
     check("T11 缺 source_code → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_FIELD", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({**SAMPLE, "metadata": {}}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {**SAMPLE, "metadata": {}})
     b = r.get_json()
     check("T12 缺 metadata.language → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_FIELD", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({**SAMPLE, "metadata": {"language": "java"}}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {**SAMPLE, "metadata": {"language": "java"}})
     b = r.get_json()
     check("T13 非法 language → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_FIELD", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({**SAMPLE, "bundle_sha256": "abc123"}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {**SAMPLE, "bundle_sha256": "abc123"})
     b = r.get_json()
     check("T14 非法 bundle_sha256 → 400", r.status_code == 400 and b["error"]["code"] == "INVALID_FIELD", f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({**SAMPLE, "bundle_sha256": "A" * 64}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {**SAMPLE, "bundle_sha256": "A" * 64})
     b = r.get_json()
     check("T15 sha 大写也算非法 → 400", r.status_code == 400, f"得到 {r.status_code} {b}")
 
-    r = client.put(f"/judge_api/jobs/{JOB2}", data=json.dumps({**SAMPLE, "source_code": 123}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB2, {**SAMPLE, "source_code": 123})
     b = r.get_json()
     check("T16 source_code 不是字符串 → 400", r.status_code == 400, f"得到 {r.status_code} {b}")
 
-    # ---- 未知字段忽略 ----
-    r = client.put(f"/judge_api/jobs/{JOB3}", data=json.dumps({**SAMPLE, "extra": "ignored"}),
-                   content_type="application/json", headers=auth)
+    r = put(JOB3, {**SAMPLE, "extra": "ignored"})
     b = r.get_json()
     check("T17 多余字段被忽略，仍 202", r.status_code == 202, f"得到 {r.status_code} {b}")
+
+    # ---- 幂等：同 ID 同内容 / 键序打乱 / 未知字段 ----
+    r = put(JOB1, SAMPLE)
+    b = r.get_json()
+    check("T18 同 ID 同内容再 PUT → 200", r.status_code == 200 and b.get("status") == "QUEUED", f"得到 {r.status_code} {b}")
+
+    reordered_text = json.dumps(
+        {
+            "bundle_url": SAMPLE["bundle_url"],
+            "bundle_sha256": SAMPLE["bundle_sha256"],
+            "extra_unknown": "xyz",          # 顶层的未知字段：忽略，不算内容
+            "metadata": {"language": "python3"},
+            "source_code": SAMPLE["source_code"],
+        },
+        indent=4,          # 多了换行和缩进
+        ensure_ascii=False,
+    )
+    r = put(JOB1, None, raw_text=reordered_text)
+    b = r.get_json()
+    check("T19 键序打乱+空白+未知字段 → 200", r.status_code == 200, f"得到 {r.status_code} {b}")
+
+    # ---- 幂等：同 ID 不同内容 ----
+    changed_code = {**SAMPLE, "source_code": SAMPLE["source_code"].replace("print", "print ") }
+    r = put(JOB1, changed_code)
+    b = r.get_json()
+    check("T20 改 source_code 一个字符 → 409", r.status_code == 409 and b["error"]["code"] == "JOB_CONFLICT", f"得到 {r.status_code} {b}")
+
+    r = client.get(f"/judge_api/jobs/{JOB1}", headers=auth)
+    b = r.get_json()
+    check("T21 409 之后 GET：状态仍是 QUEUED", r.status_code == 200 and b.get("status") == "QUEUED", f"得到 {r.status_code} {b}")
+
+    r = put(JOB1, {**SAMPLE, "metadata": {"language": "cpp17"}})
+    b = r.get_json()
+    check("T22 只改 metadata.language 也 → 409", r.status_code == 409, f"得到 {r.status_code} {b}")
+
+    # ---- 并发：20 个同 ID 同内容 ----
+    results = []
+    lock = threading.Lock()
+
+    def worker():
+        c = app.test_client()
+        resp = c.put(
+            f"/judge_api/jobs/{JOB4}",
+            data=json.dumps(SAMPLE),
+            content_type="application/json",
+            headers=auth,
+        )
+        with lock:
+            results.append(resp.status_code)
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    n202 = results.count(202)
+    n200 = results.count(200)
+    n409 = results.count(409)
+    check(f"T23 20 并发 → 1×202 + 19×200 + 0×409（实际 {n202}/{n200}/{n409}）",
+          n202 == 1 and n200 == 19 and n409 == 0 and len(results) == 20,
+          f"得到 {sorted(results)}")
+
+    conn = get_db()
+    row = conn.execute("SELECT raw_body, fingerprint FROM jobs WHERE job_id = ?", (JOB1,)).fetchone()
+    count4 = conn.execute("SELECT COUNT(*) AS c FROM jobs WHERE job_id = ?", (JOB4,)).fetchone()["c"]
+    conn.close()
+    check("T24 并发后库里该 job_id 恰好 1 条", count4 == 1, f"实际 {count4} 条")
+    check("T25 409 没覆盖原任务内容", row["raw_body"] == json.dumps(SAMPLE), "原 raw_body 被改了")
+
+    r = put(JOB1, {**SAMPLE, "metadata": {"language": "python3", "extra_meta": 1}})
+    b = r.get_json()
+    check("T26 metadata 里加字段也算改了内容 → 409", r.status_code == 409, f"得到 {r.status_code} {b}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n通过 {passed} 项，失败 {failed} 项")
