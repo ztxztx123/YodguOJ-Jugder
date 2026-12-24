@@ -1,11 +1,11 @@
-"""YogduOJ 判题机 · 第 3 步：幂等（指纹 + 202 / 200 / 409 + 并发只建一条）
+"""YogduOJ 判题机 · 第 4 步：状态机 + 假 worker
 
-在「第 2 步：鉴权 + 四字段校验」基础上加：
-  - 指纹 fingerprint()：把解析后的四个字段按固定顺序序列化，再取 sha256
-  - 首次接单 → 202；同 ID 同内容 → 200；同 ID 不同内容 → 409
-  - 用 INSERT ... ON CONFLICT DO NOTHING 把「查重 + 插入」做成一步，20 并发只落 1 条
+在「第 3 步：幂等（指纹 + 202/200/409）」基础上加：
+  - 状态白名单：QUEUED → RUNNING → FINISHED，非法迁移一律拒绝
+  - 后台线程（假 worker）：取一条 QUEUED → 改 RUNNING → 等约 1 秒 → 改 FINISHED + 固定 AC 结果
+  - 结果结构固定为 {"verdict": "AC", "diagnostics": {"compile_log": null, "runtime_error": null}}
 
-本步还没做：状态推进与假 worker（第 4 步）、重启恢复（第 5 步）。
+本步还没做：重启恢复（第 5 步）。
 """
 
 import hashlib
@@ -76,6 +76,94 @@ def error(code: str, message: str, status: int):
 def result_of(row) -> dict | None:
     """把库里存的 result_json 字符串还原成对象；没有就是 None。"""
     return json.loads(row["result_json"]) if row["result_json"] else None
+
+
+# ---------------------------------------------------------------- 状态机与假 worker
+
+# 契约 §4：QUEUED → RUNNING → FINISHED，不许跳级，FINISHED 不能往回走
+ALLOWED_TRANSITIONS = {
+    "QUEUED": {"RUNNING"},
+    "RUNNING": {"FINISHED"},
+    "FINISHED": set(),
+}
+
+
+def can_transition(current: str, nxt: str) -> bool:
+    """这次状态变化允许吗？所有改状态的地方都必须先过这一关。"""
+    return nxt in ALLOWED_TRANSITIONS.get(current, set())
+
+
+def advance_status(conn, job_id: str, current: str, nxt: str, result_obj: dict | None = None) -> bool:
+    """把任务从 current 推进到 nxt。成功返回 True，状态已经变了返回 False。"""
+    if not can_transition(current, nxt):
+        return False
+
+    if result_obj is None:
+        cur = conn.execute(
+            "UPDATE jobs SET status = ? WHERE job_id = ? AND status = ?",
+            (nxt, job_id, current),
+        )
+    else:
+        cur = conn.execute(
+            "UPDATE jobs SET status = ?, result_json = ? WHERE job_id = ? AND status = ?",
+            (nxt, json.dumps(result_obj, ensure_ascii=False), job_id, current),
+        )
+    conn.commit()
+    return cur.rowcount == 1
+
+
+def process_one(conn, work_seconds: float) -> bool:
+    """取一条排队中的任务跑完。取到了返回 True，队列空了返回 False。"""
+    row = conn.execute(
+        "SELECT job_id FROM jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return False
+
+    job_id = row["job_id"]
+
+    # 抢：只有 QUEUED 的能改成 RUNNING，防止两个 worker 抢同一条
+    cur = conn.execute(
+        "UPDATE jobs SET status = 'RUNNING' WHERE job_id = ? AND status = 'QUEUED'",
+        (job_id,),
+    )
+    conn.commit()
+    if cur.rowcount != 1:
+        return True                      # 被别人抢走了，下一轮再说
+
+    time.sleep(work_seconds)             # 假装在编译、运行
+
+    fake_result = {                      # 第 4 步：不真的判题，固定给 AC
+        "verdict": "AC",
+        "diagnostics": {"compile_log": None, "runtime_error": None},
+    }
+    advance_status(conn, job_id, "RUNNING", "FINISHED", fake_result)
+    return True
+
+
+def worker_loop(stop_event: threading.Event, work_seconds: float) -> None:
+    """后台线程：一直从队里领任务，直到收到停止信号。"""
+    conn = get_db()                      # 每个线程自己开一个连接
+    try:
+        while not stop_event.is_set():
+            did_work = process_one(conn, work_seconds)
+            if not did_work:
+                stop_event.wait(0.05)    # 没活干就歇 50 毫秒再看
+    finally:
+        conn.close()
+
+
+def start_worker(work_seconds: float = 1.0) -> tuple[threading.Thread, threading.Event]:
+    """启动假 worker 线程，返回 (线程, 停止开关)。"""
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=worker_loop,
+        args=(stop_event, work_seconds),
+        daemon=True,
+        name="fake-worker",
+    )
+    thread.start()
+    return thread, stop_event
 
 
 # ---------------------------------------------------------------- 幂等指纹
@@ -251,6 +339,7 @@ JOB1 = "4d2142c9-4e21-4b48-9d7a-f97582585cc9"
 JOB2 = "11111111-2222-4333-8444-555555555555"
 JOB3 = "22222222-3333-4444-8555-666666666666"
 JOB4 = "33333333-4444-4555-8666-777777777777"
+JOB5 = "55555555-6666-4777-8888-999999999999"
 
 
 def selftest() -> None:
@@ -427,6 +516,59 @@ def selftest() -> None:
     b = r.get_json()
     check("T26 metadata 里加字段也算改了内容 → 409", r.status_code == 409, f"得到 {r.status_code} {b}")
 
+    # ---- 状态机 + 假 worker ----
+    check("T27 非法跳级被拒（QUEUED 不能直达 FINISHED）", not can_transition("QUEUED", "FINISHED"))
+    check("T28 终态不可回退（FINISHED 不能回 RUNNING）", not can_transition("FINISHED", "RUNNING"))
+
+    r = put(JOB5, SAMPLE)
+    check("T29 新任务首次 PUT → 202 QUEUED", r.status_code == 202 and r.get_json().get("status") == "QUEUED", f"得到 {r.status_code} {r.get_json()}")
+
+    worker_thread, stop_event = start_worker(work_seconds=0.3)
+
+    seen_statuses = []
+    final_body = None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        r = client.get(f"/judge_api/jobs/{JOB5}", headers=auth)
+        b = r.get_json()
+        status = b.get("status")
+        if not seen_statuses or seen_statuses[-1] != status:
+            seen_statuses.append(status)
+        if status == "FINISHED":
+            final_body = b
+            break
+        time.sleep(0.02)
+
+    stop_event.set()
+    worker_thread.join(timeout=2)
+
+    check("T30 轮询中见过 RUNNING（QUEUED → RUNNING → FINISHED）",
+          seen_statuses[:2] == ["QUEUED", "RUNNING"] and seen_statuses[-1] == "FINISHED",
+          f"实际经过：{seen_statuses}")
+
+    expected_result = {"verdict": "AC", "diagnostics": {"compile_log": None, "runtime_error": None}}
+    check("T31 终态 result = AC + diagnostics",
+          final_body is not None and final_body.get("result") == expected_result,
+          f"得到 {final_body}")
+    check("T32 result 只含 verdict 和 diagnostics 两个字段",
+          final_body is not None and set(final_body["result"].keys()) == {"verdict", "diagnostics"},
+          f"得到 {final_body}")
+    check("T33 diagnostics 只含 compile_log 和 runtime_error",
+          final_body is not None and set(final_body["result"]["diagnostics"].keys()) == {"compile_log", "runtime_error"},
+          f"得到 {final_body}")
+
+    r = client.get(f"/judge_api/jobs/{JOB5}", headers=auth)
+    b = r.get_json()
+    check("T34 FINISHED 后再 GET 仍 200 且结果不变",
+          r.status_code == 200 and b.get("status") == "FINISHED" and b.get("result") == expected_result,
+          f"得到 {r.status_code} {b}")
+
+    r = put(JOB5, SAMPLE)
+    b = r.get_json()
+    check("T35 FINISHED 后同内容再 PUT → 200 且不回 QUEUED",
+          r.status_code == 200 and b.get("status") == "FINISHED" and b.get("result") == expected_result,
+          f"得到 {r.status_code} {b}")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n通过 {passed} 项，失败 {failed} 项")
     sys.exit(0 if failed == 0 else 1)
@@ -437,6 +579,7 @@ if __name__ == "__main__":
         selftest()
     else:
         init_db()
+        start_worker()               # 起后台线程：把 QUEUED 推到 FINISHED
         app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5001")))
 else:
     init_db()
