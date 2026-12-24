@@ -1,11 +1,28 @@
-"""YogduOJ 判题机 · 第 5 步：重启恢复
+"""YogduOJ 判题机 · 接单服务（HTTP 接口层）
 
-在「第 4 步：状态机 + 假 worker」基础上加：
-  - 启动时把上次残留的 RUNNING 刷回 QUEUED（recover_stale_running）
-  - 该恢复只允许在服务启动时执行一次；worker 正常流程仍只能 QUEUED → RUNNING → FINISHED
-  - 恢复后的任务会被新 worker 重新领取，直到 FINISHED
+判题机对外的「前台」：网站通过 HTTP 发任务、查进度；本文件负责收单、鉴权、
+字段校验、幂等、SQLite 持久化、状态机推进和重启恢复。真实编译/执行/比对
+不在本文件内，目前由固定返回 AC 的假 worker 代替。
 
-接单层至此补齐：第 1 步基础读写、第 2 步鉴权校验、第 3 步幂等、第 4 步状态机/假 worker、第 5 步重启恢复。
+接口（契约见 CONTRACT.md v1.1）：
+  PUT  /judge_api/jobs/<job_id>   发单：首次 202；同 ID 同内容 200；同 ID 不同内容 409
+  GET  /judge_api/jobs/<job_id>   查单：200 返回 status 与 result；查无此单 404
+  鉴权：Authorization: Bearer <JUDGE_TOKEN>（默认 dev-token）
+
+任务状态：QUEUED → RUNNING → FINISHED（不可跳级、不可回退）
+结果结构：{"verdict": "AC"|"WA"|..., "diagnostics": {"compile_log", "runtime_error"}}
+持久化：SQLite 文件 judge.db（可用 JUDGE_DB 覆盖；已由 .gitignore 排除）
+后台 worker：每约 1 秒完成一条任务，固定结果 AC；将来接入真实执行器时替换该环节
+重启恢复：启动时把残留的 RUNNING 刷回 QUEUED，避免任务永久卡住
+
+运行：
+  python app.py            启动服务，监听 127.0.0.1:5001
+  python app.py --selftest 跑内置自测（42 项），全绿退出码 0
+
+环境变量：
+  JUDGE_DB     数据库路径，默认 judge.db
+  JUDGE_TOKEN  服务令牌，默认 dev-token
+  PORT         监听端口，默认 5001
 """
 
 import hashlib
@@ -133,7 +150,7 @@ def process_one(conn, work_seconds: float) -> bool:
 
     time.sleep(work_seconds)             # 假装在编译、运行
 
-    fake_result = {                      # 第 4 步：不真的判题，固定给 AC
+    fake_result = {                      # 假 worker：不真的判题，固定给 AC
         "verdict": "AC",
         "diagnostics": {"compile_log": None, "runtime_error": None},
     }
@@ -173,7 +190,7 @@ def recover_stale_running(conn) -> int:
     网站轮询一辈子等不到终态。刷回 QUEUED 后，新起的 worker 会重新领取它。
 
     这是唯一一条不经过 can_transition() 的状态修改，只在启动时执行一次；
-    worker 正常流程仍严格走 QUEUED → RUNNING → FINISHED（由 T38 保证）。
+    worker 正常流程仍严格走 QUEUED → RUNNING → FINISHED（由自测 T36 保证）。
     """
     cur = conn.execute(
         "UPDATE jobs SET status = 'QUEUED', result_json = NULL WHERE status = 'RUNNING'"
@@ -304,7 +321,7 @@ def put_job(job_id: str):
 
     existing_fp = row["fingerprint"]
     if existing_fp is None:
-        # 兼容第 2 步留下的旧行：那时没写指纹，用原始请求补算
+        # 兼容旧数据：历史行没有写指纹，用原始请求补算
         existing_fp = fingerprint(json.loads(row["raw_body"]))
 
     if existing_fp != fp:
@@ -595,7 +612,7 @@ def selftest() -> None:
           r.status_code == 200 and b.get("status") == "FINISHED" and b.get("result") == expected_result,
           f"得到 {r.status_code} {b}")
 
-    # ---- 第 5 步：重启恢复 ----
+    # ---- 重启恢复 ----
     check("T36 正常流程里 RUNNING 不能退回 QUEUED",
           not can_transition("RUNNING", "QUEUED"),
           "状态表把 RUNNING→QUEUED 放开了，worker 可能会乱退")
@@ -652,7 +669,7 @@ if __name__ == "__main__":
         selftest()
     else:
         init_db()
-        recovered = recover_on_startup()     # 第 5 步：把上次残留的 RUNNING 刷回 QUEUED
+        recovered = recover_on_startup()     # 启动恢复：把上次残留的 RUNNING 刷回 QUEUED
         if recovered:
             print(f"[startup] 恢复 {recovered} 条 RUNNING 任务 → QUEUED")
         start_worker()                       # 起后台线程：把 QUEUED 推到 FINISHED
