@@ -1,11 +1,11 @@
-"""YogduOJ 判题机 · 第 4 步：状态机 + 假 worker
+"""YogduOJ 判题机 · 第 5 步：重启恢复
 
-在「第 3 步：幂等（指纹 + 202/200/409）」基础上加：
-  - 状态白名单：QUEUED → RUNNING → FINISHED，非法迁移一律拒绝
-  - 后台线程（假 worker）：取一条 QUEUED → 改 RUNNING → 等约 1 秒 → 改 FINISHED + 固定 AC 结果
-  - 结果结构固定为 {"verdict": "AC", "diagnostics": {"compile_log": null, "runtime_error": null}}
+在「第 4 步：状态机 + 假 worker」基础上加：
+  - 启动时把上次残留的 RUNNING 刷回 QUEUED（recover_stale_running）
+  - 该恢复只允许在服务启动时执行一次；worker 正常流程仍只能 QUEUED → RUNNING → FINISHED
+  - 恢复后的任务会被新 worker 重新领取，直到 FINISHED
 
-本步还没做：重启恢复（第 5 步）。
+接单层至此补齐：第 1 步基础读写、第 2 步鉴权校验、第 3 步幂等、第 4 步状态机/假 worker、第 5 步重启恢复。
 """
 
 import hashlib
@@ -164,6 +164,31 @@ def start_worker(work_seconds: float = 1.0) -> tuple[threading.Thread, threading
     )
     thread.start()
     return thread, stop_event
+
+
+def recover_stale_running(conn) -> int:
+    """服务启动时调用：把上次进程留下的 RUNNING 全部刷回 QUEUED。
+
+    为什么必须做：进程在 RUNNING 那一秒被关掉/崩溃，这条任务就永远停在 RUNNING，
+    网站轮询一辈子等不到终态。刷回 QUEUED 后，新起的 worker 会重新领取它。
+
+    这是唯一一条不经过 can_transition() 的状态修改，只在启动时执行一次；
+    worker 正常流程仍严格走 QUEUED → RUNNING → FINISHED（由 T38 保证）。
+    """
+    cur = conn.execute(
+        "UPDATE jobs SET status = 'QUEUED', result_json = NULL WHERE status = 'RUNNING'"
+    )
+    conn.commit()
+    return cur.rowcount
+
+
+def recover_on_startup() -> int:
+    """启动恢复的入口：开一次连接，恢复完关掉，返回恢复条数。"""
+    conn = get_db()
+    try:
+        return recover_stale_running(conn)
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- 幂等指纹
@@ -340,6 +365,7 @@ JOB2 = "11111111-2222-4333-8444-555555555555"
 JOB3 = "22222222-3333-4444-8555-666666666666"
 JOB4 = "33333333-4444-4555-8666-777777777777"
 JOB5 = "55555555-6666-4777-8888-999999999999"
+JOB6 = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 
 
 def selftest() -> None:
@@ -569,6 +595,53 @@ def selftest() -> None:
           r.status_code == 200 and b.get("status") == "FINISHED" and b.get("result") == expected_result,
           f"得到 {r.status_code} {b}")
 
+    # ---- 第 5 步：重启恢复 ----
+    check("T36 正常流程里 RUNNING 不能退回 QUEUED",
+          not can_transition("RUNNING", "QUEUED"),
+          "状态表把 RUNNING→QUEUED 放开了，worker 可能会乱退")
+
+    r = put(JOB6, SAMPLE)
+    check("T37 新任务 JOB6 → 202 QUEUED", r.status_code == 202, f"得到 {r.status_code}")
+
+    # 模拟“进程在 RUNNING 时被杀”：直接写库造一条 RUNNING
+    conn = get_db()
+    conn.execute("UPDATE jobs SET status = 'RUNNING' WHERE job_id = ?", (JOB6,))
+    conn.commit()
+    conn.close()
+
+    r = client.get(f"/judge_api/jobs/{JOB6}", headers=auth)
+    check("T38 模拟崩溃现场：库里只剩 RUNNING", r.get_json().get("status") == "RUNNING", f"得到 {r.get_json()}")
+
+    n_recovered = recover_on_startup()
+    r = client.get(f"/judge_api/jobs/{JOB6}", headers=auth)
+    check("T39 重启恢复：RUNNING → QUEUED",
+          n_recovered == 1 and r.get_json().get("status") == "QUEUED",
+          f"恢复 {n_recovered} 条，GET 得到 {r.get_json()}")
+
+    check("T40 恢复是幂等的：再跑一次恢复 0 条", recover_on_startup() == 0)
+
+    r = client.get(f"/judge_api/jobs/{JOB5}", headers=auth)
+    check("T41 恢复不会碰已 FINISHED 的任务",
+          r.get_json().get("status") == "FINISHED" and r.get_json().get("result") == expected_result,
+          f"得到 {r.get_json()}")
+
+    worker_thread2, stop_event2 = start_worker(work_seconds=0.2)
+    recovered_final = None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        r = client.get(f"/judge_api/jobs/{JOB6}", headers=auth)
+        b = r.get_json()
+        if b.get("status") == "FINISHED":
+            recovered_final = b
+            break
+        time.sleep(0.02)
+    stop_event2.set()
+    worker_thread2.join(timeout=2)
+
+    check("T42 恢复后的任务能被新 worker 跑到 FINISHED + AC",
+          recovered_final is not None and recovered_final.get("result") == expected_result,
+          f"得到 {recovered_final}")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n通过 {passed} 项，失败 {failed} 项")
     sys.exit(0 if failed == 0 else 1)
@@ -579,7 +652,10 @@ if __name__ == "__main__":
         selftest()
     else:
         init_db()
-        start_worker()               # 起后台线程：把 QUEUED 推到 FINISHED
+        recovered = recover_on_startup()     # 第 5 步：把上次残留的 RUNNING 刷回 QUEUED
+        if recovered:
+            print(f"[startup] 恢复 {recovered} 条 RUNNING 任务 → QUEUED")
+        start_worker()                       # 起后台线程：把 QUEUED 推到 FINISHED
         app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5001")))
 else:
     init_db()
