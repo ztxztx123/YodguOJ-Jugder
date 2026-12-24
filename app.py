@@ -17,7 +17,7 @@
 
 运行：
   python app.py            启动服务，监听 127.0.0.1:5001
-  python app.py --selftest 跑内置自测（42 项），全绿退出码 0
+  python app.py --selftest 跑内置自测（43 项），全绿退出码 0
 
 环境变量：
   JUDGE_DB     数据库路径，默认 judge.db
@@ -129,10 +129,24 @@ def advance_status(conn, job_id: str, current: str, nxt: str, result_obj: dict |
     return cur.rowcount == 1
 
 
+# ---------------------------------------------------------------- 执行层接缝
+
+def judge(job: dict) -> dict:
+    """契约 v1.1 §7 的唯一接缝：接单层只调用它，不实现执行。
+
+    本期为假实现：不编译、不运行，固定返回 AC；
+    将来接入真实执行器时保持同一签名与返回结构不变。
+    """
+    return {
+        "verdict": "AC",
+        "diagnostics": {"compile_log": None, "runtime_error": None},
+    }
+
+
 def process_one(conn, work_seconds: float) -> bool:
     """取一条排队中的任务跑完。取到了返回 True，队列空了返回 False。"""
     row = conn.execute(
-        "SELECT job_id FROM jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
+        "SELECT job_id, raw_body FROM jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
     ).fetchone()
     if row is None:
         return False
@@ -148,13 +162,28 @@ def process_one(conn, work_seconds: float) -> bool:
     if cur.rowcount != 1:
         return True                      # 被别人抢走了，下一轮再说
 
+    try:
+        payload = json.loads(row["raw_body"])
+    except (TypeError, ValueError):
+        payload = {}
+    job = {
+        "job_id": job_id,
+        "source_code": payload.get("source_code"),
+        "metadata": payload.get("metadata"),
+        "bundle_sha256": payload.get("bundle_sha256"),
+        "bundle_url": payload.get("bundle_url"),
+    }
+
     time.sleep(work_seconds)             # 假装在编译、运行
 
-    fake_result = {                      # 假 worker：不真的判题，固定给 AC
-        "verdict": "AC",
-        "diagnostics": {"compile_log": None, "runtime_error": None},
-    }
-    advance_status(conn, job_id, "RUNNING", "FINISHED", fake_result)
+    try:
+        result = judge(job)
+    except Exception as exc:             # 任何异常都必须落到终态
+        result = {
+            "verdict": "SYSTEM_ERROR",
+            "diagnostics": {"compile_log": None, "runtime_error": type(exc).__name__},
+        }
+    advance_status(conn, job_id, "RUNNING", "FINISHED", result)
     return True
 
 
@@ -163,7 +192,12 @@ def worker_loop(stop_event: threading.Event, work_seconds: float) -> None:
     conn = get_db()                      # 每个线程自己开一个连接
     try:
         while not stop_event.is_set():
-            did_work = process_one(conn, work_seconds)
+            try:
+                did_work = process_one(conn, work_seconds)
+            except Exception as exc:     # worker 线程不能因为一次异常就悄悄死掉
+                print(f"[worker] unexpected error: {exc}", file=sys.stderr)
+                stop_event.wait(0.5)
+                continue
             if not did_work:
                 stop_event.wait(0.05)    # 没活干就歇 50 毫秒再看
     finally:
@@ -658,6 +692,11 @@ def selftest() -> None:
     check("T42 恢复后的任务能被新 worker 跑到 FINISHED + AC",
           recovered_final is not None and recovered_final.get("result") == expected_result,
           f"得到 {recovered_final}")
+
+    seam_result = judge({"job_id": JOB5})
+    check("T43 执行层接缝 judge(job) 返回契约规定的结果结构",
+          seam_result == expected_result,
+          f"得到 {seam_result}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n通过 {passed} 项，失败 {failed} 项")
