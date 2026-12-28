@@ -1,4 +1,4 @@
-# YogduOJ 判题机 · 接口契约 v1.3
+# YogduOJ 判题机 · 接口契约 v1.4
 
 > 上位依据：《YodguOJ 判题机接口文档 v0.1》（`api文档.docx`）。
 > 本文件是判题机组的下位开发契约，只能细化原始接口规定，**不得改变原始规定**；冲突时以原始接口文档为准。
@@ -190,6 +190,8 @@ Authorization: Bearer <服务令牌>
 - 配置文件路径默认仓库根目录 `config.json`，可用 `JUDGE_CONFIG` 指向其他文件；JSON 格式错误、字段类型/取值不合法或出现未知字段时启动失败并抛出 `ConfigError`。
 - 修改配置只需改 `config.json` 或环境变量，无需改代码；本契约第 2–4 节的接口语义不变。
 - 自动化测试位于 `tests/` 目录，使用 Python `unittest` 组织，运行方式：`python -m unittest discover -s tests -t . -v`。
+- 客户端与验收模块位于 `judge-client-tests/` 目录（zght 提供，独立目录，不改服务端代码）：含客户端库、交互式 CLI、30 项客户端单元测试与 `acceptance.py`（mock / live 两种模式）。用法见 `judge-client-tests/README.md` 与 `judge-client-tests/MERGE_GUIDE.md`。其 `config.py` 是客户端配置，只在 `judge-client-tests/` 内运行，与服务端根目录的 `config.py` 同名不冲突。
+- 仓库根目录 `README.md` 汇总目录结构、启动方式、配置项与全部测试命令。
 
 ---
 
@@ -287,6 +289,8 @@ def judge(job) -> dict:
 
 ## 8. 验收清单（`acceptance.py` 至少覆盖）
 
+验收脚本位于 `judge-client-tests/acceptance.py`，支持 `--mode mock`（内置测试桩，不依赖服务端）与 `--mode live --base-url <地址>`（对真实服务端发请求）两种模式；命令见 `judge-client-tests/README.md`。
+
 通过 = 绿，失败 = 红。全部绿且退出码 0，才算本期完成。
 
 | 编号 | 场景 | 期望 |
@@ -361,3 +365,4 @@ def judge(job) -> dict:
 | 2026-12-15 | v1.1 | 按《YodguOJ 判题机接口文档 v0.1》修订：恢复小写连字符 UUID、原始四字段、`diagnostics` 结果结构与全部 verdict、完整 HTTP 状态码（含 503）、原始幂等规则、题包与缓存约定、原始待定事项；移除 `time_ms`/`memory_kb`/`message` 及擅自新增的正式限制，新增内容改标实现建议/待确认 | zght |
 | 2026-12-28 | v1.2 | 补充 503 实现约定（SQLite 被锁 / 数据库不可用 / 内部异常兜底 → 503 统一错误体，正常路径不变）、错误码示例与跨机联调访问地址说明（默认监听 `0.0.0.0:5001`）；不改动接口语义、状态码表与幂等规则 | lhx |
 | 2026-12-28 | v1.3 | 服务端配置抽出为 `config.json` + `config.py`（host / port / database_path / service_token / worker 参数，环境变量可覆盖），新增 §2.6；`app.py` 的测试拆分到 `tests/` 并改用 `unittest`；接口语义、状态码表与幂等规则不变 | lhx |
+| 2026-12-28 | v1.4 | 合入 zght 的客户端测试模块 `judge-client-tests/`（客户端库、交互式 CLI、30 项单测与 `acceptance.py` mock/live 验收），§2.6 / §8 补充其位置与运行方式；新增根目录 `README.md`；接口语义、状态码表与幂等规则不变 | lhx |
