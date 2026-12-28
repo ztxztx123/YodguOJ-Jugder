@@ -4,7 +4,7 @@
 字段校验、幂等、SQLite 持久化、状态机推进和重启恢复。真实编译/执行/比对
 不在本文件内，目前由固定返回 AC 的假 worker 代替。
 
-接口（契约见 CONTRACT.md v1.3）：
+接口（契约见 CONTRACT.md v1.4）：
   PUT  /judge_api/jobs/<job_id>   发单：首次 202；同 ID 同内容 200；同 ID 不同内容 409
   GET  /judge_api/jobs/<job_id>   查单：200 返回 status 与 result；查无此单 404
   鉴权：Authorization: Bearer <service_token>（config.json 默认 dev-token）
@@ -41,12 +41,12 @@ import config
 
 app = Flask(__name__)
 
-# 契约 v1.3 §2.2：小写连字符 UUID
+# 契约 v1.4 §2.2：小写连字符 UUID
 JOB_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
-# 契约 v1.3 §2.2：首版只支持这两种语言
+# 契约 v1.4 §2.2：首版只支持这两种语言
 LANGUAGES = {"python3", "cpp17"}
 
 # 题包 SHA-256：64 位小写十六进制
@@ -79,12 +79,12 @@ def init_db() -> None:
 
 
 def error(code: str, message: str, status: int):
-    """统一错误响应体：契约 v1.3 §2.5"""
+    """统一错误响应体：契约 v1.4 §2.5"""
     return jsonify({"error": {"code": code, "message": message}}), status
 
 
 def service_unavailable():
-    """契约 v1.3 §2.2 / §2.3 / §2.5：服务暂时无法接单或查询，返回统一 503 错误体。"""
+    """契约 v1.4 §2.2 / §2.3 / §2.5：服务暂时无法接单或查询，返回统一 503 错误体。"""
     return error("SERVICE_UNAVAILABLE", "judge service temporarily unavailable", 503)
 
 
@@ -130,7 +130,7 @@ def advance_status(conn, job_id: str, current: str, nxt: str, result_obj: dict |
 # ---------------------------------------------------------------- 执行层接缝
 
 def judge(job: dict) -> dict:
-    """契约 v1.3 §7 的唯一接缝：接单层只调用它，不实现执行。
+    """契约 v1.4 §7 的唯一接缝：接单层只调用它，不实现执行。
 
     本期为假实现：不编译、不运行，固定返回 AC；
     将来接入真实执行器时保持同一签名与返回结构不变。
@@ -250,7 +250,7 @@ def recover_on_startup() -> int:
 # ---------------------------------------------------------------- 幂等指纹
 
 def fingerprint(body: dict) -> str:
-    """契约 v1.3 §3：只取解析后的四个字段，规范化后取 sha256。
+    """契约 v1.4 §3：只取解析后的四个字段，规范化后取 sha256。
 
     键顺序、空白、未知字段都不影响结果（因为这里只挑四个字段、sort_keys 排序）。
     """
